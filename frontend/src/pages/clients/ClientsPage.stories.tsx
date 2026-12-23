@@ -7,6 +7,7 @@ import { expect, fireEvent, waitFor, within } from 'storybook/test';
 import { MemoryRouter } from 'react-router';
 
 import { ThemeProvider } from '@/hooks/useTheme';
+import { FullbleedHost, MOBILE_VIEWPORTS } from '@/test/storybook-mobile';
 import { SizeFormatter } from '@/utils';
 import faIR from '../../../../internal/web/translation/fa-IR.json';
 import ruRU from '../../../../internal/web/translation/ru-RU.json';
@@ -24,8 +25,18 @@ let copied = '';
 const lookedUp: string[][] = [];
 const viewedPages: number[] = [];
 
-function Fixture({ width, rtl = false }: { width?: number; rtl?: boolean }) {
-  const [query] = useState(() => new QueryClient());
+function Fixture({
+  width,
+  rtl = false,
+  fullBleed = false,
+  retry = true,
+}: {
+  width?: number;
+  rtl?: boolean;
+  fullBleed?: boolean;
+  retry?: boolean;
+}) {
+  const [query] = useState(() => new QueryClient({ defaultOptions: { queries: { retry } } }));
   const content = (
     <QueryClientProvider client={query}>
       <MemoryRouter initialEntries={['/panel/clients']}>
@@ -35,15 +46,16 @@ function Fixture({ width, rtl = false }: { width?: number; rtl?: boolean }) {
       </MemoryRouter>
     </QueryClientProvider>
   );
-  return (
+  const shell = (
     <div
       data-testid="clients-layout-shell"
       dir={rtl ? 'rtl' : 'ltr'}
-      style={width ? { width } : undefined}
+      style={fullBleed ? { width: '100%' } : width ? { width } : undefined}
     >
-      {rtl ? <ConfigProvider direction="rtl">{content}</ConfigProvider> : content}
+      {!fullBleed && rtl ? <ConfigProvider direction="rtl">{content}</ConfigProvider> : content}
     </div>
   );
+  return fullBleed ? <FullbleedHost rtl={rtl}>{shell}</FullbleedHost> : shell;
 }
 
 function response(obj: unknown, success = true) {
@@ -234,22 +246,33 @@ const WORST_CASE_CLIENTS = [
   },
 ];
 
-function mockWorstCaseClientsApi(pinned: boolean) {
+type StoryClient = (typeof WORST_CASE_CLIENTS)[number];
+
+interface MockClientsApiOptions {
+  items?: StoryClient[];
+  listResponse?: () => Promise<Response>;
+}
+
+function mockWorstCaseClientsApi(pinned: boolean, options: MockClientsApiOptions = {}) {
+  const items = options.items ?? WORST_CASE_CLIENTS;
   const originalFetch = window.fetch;
   const originalFilters = localStorage.getItem('clientsFilterState');
   const originalPinned = localStorage.getItem('sidebar-pinned');
   const originalHidden = localStorage.getItem('clientsHiddenColumns');
+  const originalWidths = localStorage.getItem('clientsColumnWidths');
   localStorage.removeItem('clientsFilterState');
   localStorage.removeItem('clientsHiddenColumns');
+  localStorage.removeItem('clientsColumnWidths');
   localStorage.setItem('sidebar-pinned', pinned ? 'true' : 'false');
 
   window.fetch = (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input, location.href);
     if (url.pathname === api + '/list/paged') {
+      if (options.listResponse) return options.listResponse();
       return response({
-        items: WORST_CASE_CLIENTS,
-        total: WORST_CASE_CLIENTS.length,
-        filtered: WORST_CASE_CLIENTS.length,
+        items,
+        total: items.length,
+        filtered: items.length,
         page: 1,
         pageSize: 25,
         groups: WORST_CASE_GROUPS,
@@ -259,7 +282,7 @@ function mockWorstCaseClientsApi(pinned: boolean) {
       return response(WORST_CASE_INBOUNDS);
     }
     if (url.pathname === api + '/onlines') {
-      return response([WORST_CASE_CLIENTS[0]!.email]);
+      return response(items[0] ? [items[0].email] : []);
     }
     if (url.pathname === '/panel/api/setting/defaultSettings') {
       return response({
@@ -284,6 +307,8 @@ function mockWorstCaseClientsApi(pinned: boolean) {
     else localStorage.setItem('sidebar-pinned', originalPinned);
     if (originalHidden === null) localStorage.removeItem('clientsHiddenColumns');
     else localStorage.setItem('clientsHiddenColumns', originalHidden);
+    if (originalWidths === null) localStorage.removeItem('clientsColumnWidths');
+    else localStorage.setItem('clientsColumnWidths', originalWidths);
   };
 }
 
@@ -304,14 +329,32 @@ async function assertTableFitsWithoutOverflow(canvasElement: HTMLElement) {
 
   const firstRow = tableContent!.querySelector<HTMLElement>('tbody tr.ant-table-row');
   expect(firstRow).not.toBeNull();
+  const actionsCell = firstRow!.querySelector<HTMLElement>('td:nth-child(2)');
+  expect(actionsCell).not.toBeNull();
+  const actionsCellRect = actionsCell!.getBoundingClientRect();
   const actionButtons = Array.from(
-    firstRow!.querySelectorAll<HTMLElement>('td:nth-child(2) button'),
+    actionsCell!.querySelectorAll<HTMLElement>('.client-actions-grid button'),
   );
   expect(actionButtons).toHaveLength(6);
   for (const btn of actionButtons) {
     const rect = btn.getBoundingClientRect();
-    expect(rect.left).toBeGreaterThanOrEqual(contentRect.left - 1);
-    expect(rect.right).toBeLessThanOrEqual(contentRect.right + 1);
+    expect(rect.left).toBeGreaterThanOrEqual(actionsCellRect.left - 1);
+    expect(rect.right).toBeLessThanOrEqual(actionsCellRect.right + 1);
+  }
+  const enableSwitch = actionsCell!.querySelector<HTMLElement>('button[role="switch"]');
+  expect(enableSwitch).not.toBeNull();
+  const switchRect = enableSwitch!.getBoundingClientRect();
+  expect(switchRect.left).toBeGreaterThanOrEqual(actionsCellRect.left - 1);
+  expect(switchRect.right).toBeLessThanOrEqual(actionsCellRect.right + 1);
+
+  for (const cell of Array.from(
+    firstRow!.querySelectorAll<HTMLElement>(
+      'td.client-inbounds-col, td.client-nowrap-col, td.client-status-speed-col',
+    ),
+  )) {
+    const cellRect = cell.getBoundingClientRect();
+    expect(cell.scrollWidth).toBeLessThanOrEqual(cell.clientWidth + 1);
+    expect(cellRect.right).toBeLessThanOrEqual(contentRect.right + 1);
   }
 
   for (const cell of Array.from(
@@ -423,6 +466,190 @@ export const DesktopLayoutFitRTL: Story = {
   },
 };
 
+export const DesktopColumnResizeAndReflow: Story = {
+  parameters: { a11y: { disable: true } },
+  render: () => <Fixture width={1920} />,
+  beforeEach: () => mockWorstCaseClientsApi(true),
+  play: async ({ canvasElement, userEvent }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText(WORST_CASE_CLIENTS[0]!.email);
+
+    const inboundsTh = canvasElement.querySelector<HTMLElement>(
+      'thead th[data-col-key="inboundIds"]',
+    );
+    const emailTh = canvasElement.querySelector<HTMLElement>('thead th[data-col-key="email"]');
+    expect(inboundsTh && emailTh).toBeTruthy();
+    const initialInbounds = inboundsTh!.getBoundingClientRect().width;
+    const handle = inboundsTh!.querySelector<HTMLElement>('.col-resize-handle')!;
+    const handleRect = handle.getBoundingClientRect();
+
+    handle.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        pointerId: 1,
+        clientX: handleRect.left + 4,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        pointerId: 1,
+        clientX: handleRect.left + 84,
+      }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }));
+
+    await waitFor(() => {
+      const saved = JSON.parse(localStorage.getItem('clientsColumnWidths') || '{}');
+      expect(Object.keys(saved)).toEqual(['inboundIds']);
+      expect(inboundsTh!.getBoundingClientRect().width).toBeGreaterThan(initialInbounds + 50);
+    });
+
+    // Narrowing to 1024px scrolls locally inside the table without overflowing the document.
+    const shell = canvas.getByTestId('clients-layout-shell');
+    shell.style.width = '1024px';
+    await waitFor(() => {
+      const tableContent = canvasElement.querySelector<HTMLElement>('.ant-table-content')!;
+      expect(tableContent.scrollWidth).toBeGreaterThan(tableContent.clientWidth);
+    });
+    shell.style.width = '1920px';
+
+    await userEvent.click(canvas.getByRole('button', { name: /columns/i }));
+    const resetItem = await within(document.body).findByText('Reset column widths');
+    await userEvent.click(resetItem);
+    await waitFor(() => {
+      expect(localStorage.getItem('clientsColumnWidths')).toBeNull();
+    });
+  },
+};
+
+async function assertMinResizeContainment(canvasElement: HTMLElement, rtl: boolean) {
+  const dragToMin = (colKey: string, pointerId: number) => {
+    const th = canvasElement.querySelector<HTMLElement>(`thead th[data-col-key="${colKey}"]`);
+    expect(th).not.toBeNull();
+    const handle = th!.querySelector<HTMLElement>('.col-resize-handle')!;
+    const rect = handle.getBoundingClientRect();
+    const startX = rect.left + rect.width / 2;
+    const shrinkDelta = rtl ? 500 : -500;
+    handle.dispatchEvent(
+      new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId, clientX: startX }),
+    );
+    window.dispatchEvent(
+      new PointerEvent('pointermove', { bubbles: true, pointerId, clientX: startX + shrinkDelta }),
+    );
+    window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId }));
+  };
+
+  dragToMin('actionsEnable', 1);
+  dragToMin('traffic', 2);
+
+  await waitFor(() => {
+    const saved = JSON.parse(localStorage.getItem('clientsColumnWidths') || '{}');
+    expect(saved).toEqual({ actionsEnable: 120, traffic: 244 });
+  });
+
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+    document.documentElement.clientWidth + 1,
+  );
+
+  const firstRow = canvasElement.querySelector<HTMLElement>('tbody tr.ant-table-row');
+  expect(firstRow).not.toBeNull();
+
+  const actionsCell = firstRow!.querySelector<HTMLElement>('td.client-actions-cell');
+  expect(actionsCell).not.toBeNull();
+  const actionsRect = actionsCell!.getBoundingClientRect();
+  const actionButtons = Array.from(
+    actionsCell!.querySelectorAll<HTMLElement>('.client-actions-grid button'),
+  );
+  expect(actionButtons).toHaveLength(6);
+  for (const btn of actionButtons) {
+    const r = btn.getBoundingClientRect();
+    expect(r.left).toBeGreaterThanOrEqual(actionsRect.left - 1);
+    expect(r.right).toBeLessThanOrEqual(actionsRect.right + 1);
+  }
+  const enableSwitch = actionsCell!.querySelector<HTMLElement>('button[role="switch"]');
+  expect(enableSwitch).not.toBeNull();
+  const switchRect = enableSwitch!.getBoundingClientRect();
+  expect(switchRect.left).toBeGreaterThanOrEqual(actionsRect.left - 1);
+  expect(switchRect.right).toBeLessThanOrEqual(actionsRect.right + 1);
+
+  const trafficInner = firstRow!.querySelector<HTMLElement>('.client-traffic-cell');
+  const trafficCell = trafficInner?.closest<HTMLElement>('td') ?? null;
+  expect(trafficInner && trafficCell).toBeTruthy();
+  const trafficRect = trafficCell!.getBoundingClientRect();
+  const used = trafficInner!.querySelector<HTMLElement>('.client-traffic-cell-used')!;
+  const bar = trafficInner!.querySelector<HTMLElement>('.client-traffic-cell-bar')!;
+  const limit = trafficInner!.querySelector<HTMLElement>('.client-traffic-cell-limit')!;
+  for (const el of [used, bar, limit]) {
+    const r = el.getBoundingClientRect();
+    expect(r.left).toBeGreaterThanOrEqual(trafficRect.left - 1);
+    expect(r.right).toBeLessThanOrEqual(trafficRect.right + 1);
+  }
+  if (rtl) {
+    expect(bar.getBoundingClientRect().right).toBeLessThanOrEqual(
+      used.getBoundingClientRect().left + 1,
+    );
+    expect(limit.getBoundingClientRect().right).toBeLessThanOrEqual(
+      bar.getBoundingClientRect().left + 1,
+    );
+  } else {
+    expect(used.getBoundingClientRect().right).toBeLessThanOrEqual(
+      bar.getBoundingClientRect().left + 1,
+    );
+    expect(bar.getBoundingClientRect().right).toBeLessThanOrEqual(
+      limit.getBoundingClientRect().left + 1,
+    );
+  }
+}
+
+const DESKTOP_1920_VIEWPORT = {
+  desktop1920: { name: 'Desktop 1920', styles: { width: '1920px', height: '960px' } },
+};
+
+export const DesktopColumnResizeMinimumContainment: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: DESKTOP_1920_VIEWPORT },
+  },
+  globals: { viewport: { value: 'desktop1920', isRotated: false } },
+  render: () => <Fixture />,
+  beforeEach: () => mockWorstCaseClientsApi(true),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText(WORST_CASE_CLIENTS[0]!.email);
+    await assertMinResizeContainment(canvasElement, false);
+  },
+};
+
+export const DesktopColumnResizeMinimumContainmentRTL: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: DESKTOP_1920_VIEWPORT },
+  },
+  globals: { viewport: { value: 'desktop1920', isRotated: false } },
+  render: () => <Fixture rtl />,
+  beforeEach: async () => {
+    const cleanupApi = mockWorstCaseClientsApi(true);
+    const originalLng = i18next.language;
+    if (!i18next.hasResourceBundle('fa-IR', 'translation')) {
+      i18next.addResourceBundle('fa-IR', 'translation', faIR, true, true);
+    }
+    await i18next.changeLanguage('fa-IR');
+    return async () => {
+      await i18next.changeLanguage(originalLng);
+      cleanupApi();
+    };
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText(WORST_CASE_CLIENTS[0]!.email);
+    await assertMinResizeContainment(canvasElement, true);
+  },
+};
+
 export const MobileCloneMenu: Story = {
   parameters: {
     a11y: { context: '.ant-dropdown-menu' },
@@ -457,8 +684,13 @@ const [ACTIVE, EXPIRING, DEPLETED, DISABLED] = WORST_CASE_CLIENTS.map((client) =
 
 // Detail requests stay pending until the play releases them, so the order the
 // server answers in is the test's to choose.
-function mockRowClickApi(mobile: boolean, hiddenColumns: string[] = []) {
-  const cleanupApi = mockWorstCaseClientsApi(true);
+function mockRowClickApi(
+  mobile: boolean,
+  hiddenColumns: string[] = [],
+  options: MockClientsApiOptions = {},
+) {
+  const items = options.items ?? WORST_CASE_CLIENTS;
+  const cleanupApi = mockWorstCaseClientsApi(true, options);
   localStorage.setItem('clientsHiddenColumns', JSON.stringify(hiddenColumns));
   detailRequests.length = 0;
   const listFetch = window.fetch;
@@ -466,7 +698,7 @@ function mockRowClickApi(mobile: boolean, hiddenColumns: string[] = []) {
     const url = new URL(input instanceof Request ? input.url : input, location.href);
     if (!url.pathname.startsWith(api + '/get/')) return listFetch(input, init);
     const email = decodeURIComponent(url.pathname.slice((api + '/get/').length));
-    const client = WORST_CASE_CLIENTS.find((record) => record.email === email)!;
+    const client = items.find((record) => record.email === email)!;
     return new Promise((resolve) => {
       detailRequests.push({
         email,
@@ -704,7 +936,7 @@ export const DesktopToolbarDialogsDropAPendingDetail: Story = {
 export const DesktopInfoStaysKeyboardReachableWithActionsHidden: Story = {
   parameters: { a11y: { disable: true } },
   render: () => <Fixture width={1920} />,
-  beforeEach: () => mockRowClickApi(false, ['actions']),
+  beforeEach: () => mockRowClickApi(false, ['actionsEnable']),
   play: async ({ canvasElement, userEvent }) => {
     const canvas = within(canvasElement);
     await canvas.findByText(ACTIVE);
@@ -742,7 +974,7 @@ async function expectEmailAndInfoInsideTheirCells(canvasElement: HTMLElement) {
 export const DesktopNarrowEmailAndInfoStayInTheirCell: Story = {
   parameters: { a11y: { disable: true } },
   render: () => <Fixture width={1920} />,
-  beforeEach: () => mockRowClickApi(false, ['actions']),
+  beforeEach: () => mockRowClickApi(false, ['actionsEnable']),
   play: async ({ canvasElement }) => expectEmailAndInfoInsideTheirCells(canvasElement),
 };
 
@@ -750,7 +982,7 @@ export const DesktopNarrowEmailAndInfoStayInTheirCellRTL: Story = {
   parameters: { a11y: { disable: true } },
   render: () => <Fixture width={1920} rtl />,
   beforeEach: async () => {
-    const cleanupApi = mockRowClickApi(false, ['actions']);
+    const cleanupApi = mockRowClickApi(false, ['actionsEnable']);
     const originalLng = i18next.language;
     if (!i18next.hasResourceBundle('fa-IR', 'translation')) {
       i18next.addResourceBundle('fa-IR', 'translation', faIR, true, true);
@@ -821,5 +1053,525 @@ export const MobileCardClickOpensTheClickedClient: Story = {
     await expect(dialogTitles().some((title) => title.startsWith('Client Information'))).toBe(
       false,
     );
+  },
+};
+
+const MOBILE_STRIP_CLIENTS: StoryClient[] = Array.from({ length: 12 }, (_, index) => {
+  const template = WORST_CASE_CLIENTS[index % WORST_CASE_CLIENTS.length]!;
+  return {
+    ...template,
+    id: template.id + index * 10,
+    email: `strip-${index + 1}.${template.email}`,
+    subId: `${template.subId}-strip-${index + 1}`,
+  };
+});
+
+type StripTheme = 'light' | 'dark' | 'ultra';
+
+const THEME_STORAGE_KEYS = ['theme-mode', 'dark-mode', 'isUltraDarkThemeEnabled'] as const;
+
+function applyStoryTheme(theme: StripTheme) {
+  const saved = THEME_STORAGE_KEYS.map((key) => [key, localStorage.getItem(key)] as const);
+  localStorage.setItem('theme-mode', theme === 'light' ? 'light' : 'dark');
+  localStorage.setItem('dark-mode', String(theme !== 'light'));
+  localStorage.setItem('isUltraDarkThemeEnabled', String(theme === 'ultra'));
+  return () => {
+    for (const [key, value] of saved) {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    }
+  };
+}
+
+function prepareStripStory(
+  theme: StripTheme,
+  options: MockClientsApiOptions = {},
+  rowClickMobile?: boolean,
+) {
+  const cleanupTheme = applyStoryTheme(theme);
+  const cleanupApi =
+    rowClickMobile === undefined
+      ? mockWorstCaseClientsApi(true, options)
+      : mockRowClickApi(rowClickMobile, [], options);
+  const originalScroll = window.scrollY;
+  window.scrollTo(0, 0);
+  return () => {
+    cleanupApi();
+    cleanupTheme();
+    window.scrollTo(0, originalScroll);
+  };
+}
+
+function centerOf(element: Element) {
+  const rect = element.getBoundingClientRect();
+  return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+}
+
+function expectStripCover(contentArea: HTMLElement, theme: StripTheme) {
+  const page = contentArea.closest<HTMLElement>('.clients-page');
+  expect(page).not.toBeNull();
+  const expected =
+    theme === 'light'
+      ? 'rgb(230, 232, 236)'
+      : theme === 'dark'
+        ? 'rgb(26, 27, 31)'
+        : 'rgb(0, 0, 0)';
+  expect(getComputedStyle(page!).backgroundColor).toBe(expected);
+  const cover = getComputedStyle(contentArea, '::before');
+  expect(cover.content).not.toBe('none');
+  expect(cover.position).toBe('fixed');
+  expect(cover.top).toBe('0px');
+  expect(cover.left).toBe('0px');
+  expect(cover.right).toBe('0px');
+  expect(cover.height).toBe('60px');
+  expect(cover.backgroundColor).toBe(expected);
+  expect(cover.opacity).toBe('1');
+  expect(cover.pointerEvents).toBe('auto');
+  expect(Number(cover.zIndex)).toBeGreaterThan(10);
+  if (theme === 'light') {
+    expect(page!.classList.contains('is-dark')).toBe(false);
+  } else {
+    expect(page!.classList.contains('is-dark')).toBe(true);
+  }
+  expect(page!.classList.contains('is-ultra')).toBe(theme === 'ultra');
+}
+
+async function assertStripShellTop(canvasElement: HTMLElement, theme: StripTheme) {
+  await waitFor(() => {
+    expect(window.scrollY).toBe(0);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  });
+  const canvas = within(canvasElement);
+  const contentArea = canvasElement.querySelector<HTMLElement>('.content-area');
+  const summary = canvasElement.querySelector<HTMLElement>('.summary-card');
+  const drawerHandle = canvasElement.querySelector<HTMLElement>('.drawer-handle');
+  expect(contentArea).not.toBeNull();
+  expect(summary).not.toBeNull();
+  expect(drawerHandle).not.toBeNull();
+  expect(getComputedStyle(contentArea!).paddingTop).toBe('60px');
+  expectStripCover(contentArea!, theme);
+  const summaryRect = summary!.getBoundingClientRect();
+  expect(drawerHandle!.getBoundingClientRect().bottom).toBeLessThanOrEqual(summaryRect.top + 1);
+  expect(summaryRect.top).toBeGreaterThanOrEqual(60);
+  const summaryHit = document.elementFromPoint(summaryRect.left + 16, summaryRect.top + 16);
+  expect(summaryHit).not.toBeNull();
+  expect(summary!.contains(summaryHit)).toBe(true);
+  const addButton = canvas.getByRole('button', { name: 'Add Clients' });
+  const addPoint = centerOf(addButton);
+  const addHit = document.elementFromPoint(addPoint.x, addPoint.y);
+  expect(addHit).not.toBeNull();
+  expect(addButton.contains(addHit)).toBe(true);
+  return { contentArea: contentArea!, summary: summary!, drawerHandle: drawerHandle! };
+}
+
+async function assertStripTop(canvasElement: HTMLElement, theme: StripTheme) {
+  await within(canvasElement).findByText(MOBILE_STRIP_CLIENTS[0]!.email);
+  return assertStripShellTop(canvasElement, theme);
+}
+
+async function scrollCardIntoStrip(canvasElement: HTMLElement) {
+  const canvas = within(canvasElement);
+  const card = canvas
+    .getByText(MOBILE_STRIP_CLIENTS[0]!.email)
+    .closest<HTMLElement>('.client-card');
+  expect(card).not.toBeNull();
+  const filterBar = canvasElement.querySelector<HTMLElement>('.filter-bar.mobile');
+  expect(filterBar).not.toBeNull();
+  const x = Math.round(window.innerWidth * 0.6);
+  const cardTop = card!.getBoundingClientRect().top + window.scrollY;
+  window.scrollTo(0, Math.max(0, cardTop - 20));
+  await waitFor(() => {
+    expect(window.scrollY).toBeGreaterThan(0);
+    expect(Math.round(filterBar!.getBoundingClientRect().top)).toBe(60);
+    const rect = card!.getBoundingClientRect();
+    expect(rect.top).toBeLessThanOrEqual(30);
+    expect(rect.bottom).toBeGreaterThan(40);
+    expect(rect.left).toBeLessThanOrEqual(x);
+    expect(rect.right).toBeGreaterThanOrEqual(x);
+  });
+  return { card: card!, filterBar: filterBar!, x };
+}
+
+function cardFocusableControls(card: HTMLElement) {
+  return Array.from(
+    card.querySelectorAll<HTMLElement>('input[type="checkbox"], button:not([disabled])'),
+  ).filter((element) => element.tabIndex >= 0);
+}
+
+async function arrangeObscuredCardFocus(canvasElement: HTMLElement) {
+  const cards = Array.from(canvasElement.querySelectorAll<HTMLElement>('.client-card'));
+  expect(cards.length).toBeGreaterThan(1);
+  const targetControls = cardFocusableControls(cards[0]!);
+  const target = targetControls[targetControls.length - 1]!;
+  const source = cardFocusableControls(cards[1]!)[0]!;
+  expect(target).toBeDefined();
+  expect(source).toBeDefined();
+  const docTop = target.getBoundingClientRect().top + window.scrollY;
+  window.scrollTo(0, Math.max(0, docTop - 20));
+  const filterBar = canvasElement.querySelector<HTMLElement>('.filter-bar.mobile')!;
+  expect(filterBar).not.toBeNull();
+  await waitFor(() => {
+    expect(window.scrollY).toBeGreaterThan(0);
+    expect(Math.round(filterBar.getBoundingClientRect().top)).toBe(60);
+    const targetRect = target.getBoundingClientRect();
+    expect(targetRect.top).toBeGreaterThanOrEqual(0);
+    expect(targetRect.bottom).toBeLessThanOrEqual(60);
+    const sourceRect = source.getBoundingClientRect();
+    expect(sourceRect.top).toBeGreaterThan(filterBar.getBoundingClientRect().bottom);
+    expect(sourceRect.bottom).toBeLessThan(window.innerHeight);
+  });
+  return { target, source, filterBar };
+}
+
+async function assertKeyboardRevealsObscuredCardControl(
+  canvasElement: HTMLElement,
+  storyTab: (options?: { shift?: boolean }) => Promise<void>,
+) {
+  const { userEvent } =
+    '__vitest_browser__' in globalThis ? await import('vitest/browser') : { userEvent: undefined };
+  const tab = userEvent ? (options?: { shift?: boolean }) => userEvent.tab(options) : storyTab;
+  const { target, source, filterBar } = await arrangeObscuredCardFocus(canvasElement);
+  const filterHeight = filterBar.getBoundingClientRect().height;
+  expect(filterHeight).toBeGreaterThan(40);
+  source.focus({ preventScroll: true });
+  expect(document.activeElement).toBe(source);
+  const obscuredScroll = window.scrollY;
+  await tab({ shift: true });
+  await waitFor(() => {
+    expect(document.activeElement).toBe(target);
+    const rect = target.getBoundingClientRect();
+    expect(rect.top).toBeGreaterThanOrEqual(filterBar.getBoundingClientRect().bottom + 1);
+    expect(rect.bottom).toBeLessThanOrEqual(window.innerHeight);
+  });
+  const targetRect = target.getBoundingClientRect();
+  const hit = document.elementFromPoint(
+    targetRect.left + targetRect.width / 2,
+    targetRect.top + targetRect.height / 2,
+  );
+  expect(hit).not.toBeNull();
+  expect(target === hit || target.contains(hit)).toBe(true);
+  expect(window.scrollY).toBeLessThan(obscuredScroll);
+
+  const visibleScroll = window.scrollY;
+  await tab();
+  await waitFor(() => {
+    expect(document.activeElement).toBe(source);
+    expect(source.matches(':focus-visible')).toBe(true);
+  });
+  const sourceRect = source.getBoundingClientRect();
+  expect(sourceRect.top).toBeGreaterThan(filterBar.getBoundingClientRect().bottom);
+  expect(sourceRect.bottom).toBeLessThan(window.innerHeight);
+  expect(window.scrollY).toBe(visibleScroll);
+}
+
+async function expectScrolledStripCover(canvasElement: HTMLElement, theme: StripTheme) {
+  const { contentArea } = await assertStripTop(canvasElement, theme);
+  const { card, filterBar, x } = await scrollCardIntoStrip(canvasElement);
+  const hit = document.elementFromPoint(x, 30);
+  expect(hit).toBe(contentArea);
+  expect(hit?.closest('.client-card')).toBeNull();
+  const barHit = document.elementFromPoint(x, filterBar.getBoundingClientRect().top + 10);
+  expect(barHit).not.toBeNull();
+  expect(filterBar.contains(barHit)).toBe(true);
+  expect(card.getBoundingClientRect().top).toBeLessThan(60);
+  window.scrollTo(0, 0);
+  await waitFor(() => expect(window.scrollY).toBe(0));
+}
+
+export const MobileStickyStrip390: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'mobile390', isRotated: false } },
+  render: () => <Fixture fullBleed />,
+  beforeEach: () => prepareStripStory('light', { items: MOBILE_STRIP_CLIENTS }, true),
+  play: async ({ canvasElement, userEvent }) => {
+    const canvas = within(canvasElement);
+    const screen = within(document.body);
+    const { contentArea } = await assertStripTop(canvasElement, 'light');
+    const { card, filterBar, x } = await scrollCardIntoStrip(canvasElement);
+
+    const hit = document.elementFromPoint(x, 30);
+    expect(hit).toBe(contentArea);
+    expect(hit?.closest('.client-card')).toBeNull();
+    const checkbox = card.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const toggle = card.querySelector<HTMLElement>('[role="switch"]')!;
+    expect(checkbox).not.toBeNull();
+    expect(toggle).not.toBeNull();
+    const before = {
+      details: detailEmails().length,
+      checked: checkbox.checked,
+      enabled: toggle.getAttribute('aria-checked'),
+    };
+    await userEvent.click(hit!);
+    await settle();
+    expect(detailEmails()).toHaveLength(before.details);
+    expect(dialogTitles()).toEqual([]);
+    expect(checkbox.checked).toBe(before.checked);
+    expect(toggle.getAttribute('aria-checked')).toBe(before.enabled);
+
+    const cards = Array.from(canvasElement.querySelectorAll<HTMLElement>('.client-card'));
+    const visibleCard = cards[1]!;
+    expect(visibleCard.getBoundingClientRect().top).toBeGreaterThan(
+      filterBar.getBoundingClientRect().bottom,
+    );
+    const comment = visibleCard.querySelector<HTMLElement>('.client-card-comment')!;
+    expect(comment).not.toBeNull();
+    const commentPoint = centerOf(comment);
+    const commentHit = document.elementFromPoint(commentPoint.x, commentPoint.y);
+    expect(commentHit).not.toBeNull();
+    expect(visibleCard.contains(commentHit)).toBe(true);
+    await userEvent.click(commentHit!);
+    await waitFor(() => expect(detailEmails()).toEqual([MOBILE_STRIP_CLIENTS[1]!.email]));
+    releaseDetail(MOBILE_STRIP_CLIENTS[1]!.email);
+    await expectOnlyDialog(infoTitle(MOBILE_STRIP_CLIENTS[1]!.email));
+    await closeDialogs();
+    await waitFor(() => expect(Math.round(filterBar.getBoundingClientRect().top)).toBe(60));
+    await assertKeyboardRevealsObscuredCardControl(canvasElement, (options) =>
+      userEvent.tab(options),
+    );
+
+    const filterButton = within(filterBar).getByRole('button', { name: 'Filter' });
+    await userEvent.click(filterButton);
+    const filterTitle = await screen.findByText('Filter clients');
+    await waitFor(() => expect(filterTitle).toBeVisible());
+    const filterDrawer = filterTitle.closest<HTMLElement>('.ant-drawer-section');
+    expect(filterDrawer).not.toBeNull();
+    await userEvent.click(within(filterDrawer!).getByRole('button', { name: 'Close' }));
+    await waitFor(() =>
+      expect(within(document.body).queryByText('Filter clients')).not.toBeInTheDocument(),
+    );
+
+    const sortSelect = within(filterBar).getByRole('combobox', { name: 'Sort' });
+    const sortPoint = centerOf(sortSelect);
+    const sortHit = document.elementFromPoint(sortPoint.x, sortPoint.y);
+    expect(sortHit).not.toBeNull();
+    expect(filterBar.contains(sortHit)).toBe(true);
+    await userEvent.click(sortSelect);
+    const option = await within(document.body).findByText('Oldest first', {
+      selector: '.ant-select-item-option-content',
+    });
+    await waitFor(() => expect(option).toBeVisible());
+    await userEvent.click(option);
+    await waitFor(() => {
+      const dropdown = document.querySelector<HTMLElement>('.ant-select-dropdown');
+      expect(
+        !dropdown ||
+          dropdown.classList.contains('ant-select-dropdown-hidden') ||
+          getComputedStyle(dropdown).display === 'none',
+      ).toBe(true);
+    });
+
+    const handle = canvasElement.querySelector<HTMLElement>('.drawer-handle')!;
+    const handlePoint = centerOf(handle);
+    const handleHit = document.elementFromPoint(handlePoint.x, handlePoint.y);
+    expect(handleHit).not.toBeNull();
+    expect(handle.contains(handleHit)).toBe(true);
+    await userEvent.click(handleHit!);
+    const closeDrawer = await waitFor(() => {
+      const button = document.querySelector<HTMLElement>('.drawer-close');
+      expect(button).not.toBeNull();
+      expect(button!).toBeVisible();
+      return button!;
+    });
+    await userEvent.click(closeDrawer);
+    await waitFor(() => expect(document.querySelector('.drawer-handle')).toBeVisible());
+    await waitFor(() => {
+      const mask = document.querySelector<HTMLElement>('.ant-drawer-mask');
+      expect(!mask || getComputedStyle(mask).display === 'none').toBe(true);
+    });
+
+    const scrollBefore = window.scrollY;
+    window.scrollBy(0, 40);
+    await waitFor(() => expect(window.scrollY).toBeGreaterThan(scrollBefore));
+    window.scrollTo(0, 0);
+    await waitFor(() => {
+      expect(window.scrollY).toBe(0);
+      expect(filterBar.getBoundingClientRect().top).toBeGreaterThan(60);
+    });
+    const addButton = canvas.getByRole('button', { name: 'Add Clients' });
+    const addPoint = centerOf(addButton);
+    const addHit = document.elementFromPoint(addPoint.x, addPoint.y);
+    expect(addHit).not.toBeNull();
+    expect(addButton.contains(addHit)).toBe(true);
+    await userEvent.click(addButton);
+    await expectOnlyDialog('Add Client');
+    await closeDialogs();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  },
+};
+
+export const MobileStickyStrip320: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'mobile320', isRotated: false } },
+  render: () => <Fixture fullBleed />,
+  beforeEach: () => prepareStripStory('light', { items: MOBILE_STRIP_CLIENTS }),
+  play: async ({ canvasElement, userEvent }) => {
+    await expectScrolledStripCover(canvasElement, 'light');
+    await assertKeyboardRevealsObscuredCardControl(canvasElement, (options) =>
+      userEvent.tab(options),
+    );
+  },
+};
+
+export const MobileStickyStrip768: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'mobile768', isRotated: false } },
+  render: () => <Fixture fullBleed />,
+  beforeEach: () => prepareStripStory('light', { items: MOBILE_STRIP_CLIENTS }),
+  play: ({ canvasElement }) => expectScrolledStripCover(canvasElement, 'light'),
+};
+
+export const MobileStickyStrip390RTLDark: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'mobile390', isRotated: false }, theme: 'dark' },
+  render: () => <Fixture fullBleed rtl />,
+  beforeEach: () => prepareStripStory('dark', { items: MOBILE_STRIP_CLIENTS }),
+  play: ({ canvasElement }) => expectScrolledStripCover(canvasElement, 'dark'),
+};
+
+export const MobileStickyStrip390UltraDark: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'mobile390', isRotated: false }, theme: 'dark' },
+  render: () => <Fixture fullBleed />,
+  beforeEach: () => prepareStripStory('ultra', { items: MOBILE_STRIP_CLIENTS }),
+  play: ({ canvasElement }) => expectScrolledStripCover(canvasElement, 'ultra'),
+};
+
+export const DesktopStickyStrip769NoCover: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'desktop769', isRotated: false } },
+  render: () => <Fixture fullBleed />,
+  beforeEach: () => prepareStripStory('light', { items: MOBILE_STRIP_CLIENTS }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText(MOBILE_STRIP_CLIENTS[0]!.email);
+    const contentArea = canvasElement.querySelector<HTMLElement>('.content-area')!;
+    expect(contentArea).not.toBeNull();
+    expect(getComputedStyle(contentArea).paddingTop).toBe('24px');
+    expect(getComputedStyle(contentArea, '::before').content).toBe('none');
+    expect(canvasElement.querySelector('.filter-bar.mobile')).toBeNull();
+    expect(canvasElement.querySelector('.filter-bar')).not.toBeNull();
+    const drawerHandle = canvasElement.querySelector<HTMLElement>('.drawer-handle');
+    expect(drawerHandle).not.toBeNull();
+    expect(getComputedStyle(drawerHandle!).display).toBe('none');
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  },
+};
+
+export const MobileStickyStripEmptyState: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'mobile390', isRotated: false } },
+  render: () => <Fixture fullBleed />,
+  beforeEach: () => prepareStripStory('light', { items: [] }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText('Nothing here yet');
+    const { contentArea } = await assertStripShellTop(canvasElement, 'light');
+    expect(canvasElement.querySelectorAll('.client-card')).toHaveLength(0);
+    const empty = canvasElement.querySelector<HTMLElement>('.card-empty')!;
+    expect(empty.getBoundingClientRect().top).toBeGreaterThan(60);
+    expect(getComputedStyle(contentArea, '::before').position).toBe('fixed');
+  },
+};
+
+export const MobileStickyStripShortList: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'mobile390', isRotated: false } },
+  render: () => <Fixture fullBleed />,
+  beforeEach: () => prepareStripStory('light', { items: MOBILE_STRIP_CLIENTS.slice(0, 1) }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText(MOBILE_STRIP_CLIENTS[0]!.email);
+    await assertStripShellTop(canvasElement, 'light');
+    const cards = canvasElement.querySelectorAll<HTMLElement>('.client-card');
+    expect(cards).toHaveLength(1);
+    const filterBar = canvasElement.querySelector<HTMLElement>('.filter-bar.mobile')!;
+    expect(cards[0]!.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      filterBar.getBoundingClientRect().bottom,
+    );
+    const comment = cards[0]!.querySelector<HTMLElement>('.client-card-comment')!;
+    const point = centerOf(comment);
+    const hit = document.elementFromPoint(point.x, point.y);
+    expect(hit).not.toBeNull();
+    expect(cards[0]!.contains(hit)).toBe(true);
+  },
+};
+
+export const MobileStickyStripLoadingState: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'mobile390', isRotated: false } },
+  render: () => <Fixture fullBleed />,
+  beforeEach: () =>
+    prepareStripStory('light', { listResponse: () => new Promise<Response>(() => {}) }),
+  play: async ({ canvasElement }) => {
+    await waitFor(() => {
+      expect(canvasElement.querySelector('.loading-spacer')).not.toBeNull();
+    });
+    const contentArea = canvasElement.querySelector<HTMLElement>('.content-area')!;
+    expect(getComputedStyle(contentArea).paddingTop).toBe('60px');
+    expectStripCover(contentArea, 'light');
+    const spacer = canvasElement.querySelector<HTMLElement>('.loading-spacer')!;
+    expect(spacer.getBoundingClientRect().top).toBeGreaterThanOrEqual(60);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
+  },
+};
+
+export const MobileStickyStripErrorState: Story = {
+  parameters: {
+    a11y: { disable: true },
+    layout: 'fullscreen',
+    viewport: { options: MOBILE_VIEWPORTS },
+  },
+  globals: { viewport: { value: 'mobile390', isRotated: false } },
+  render: () => <Fixture fullBleed retry={false} />,
+  beforeEach: () => prepareStripStory('light', { listResponse: () => response({}, false) }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const errorTitle = await canvas.findByText('Something went wrong');
+    const contentArea = canvasElement.querySelector<HTMLElement>('.content-area')!;
+    expect(getComputedStyle(contentArea).paddingTop).toBe('60px');
+    expectStripCover(contentArea, 'light');
+    expect(errorTitle.getBoundingClientRect().top).toBeGreaterThanOrEqual(60);
+    const refresh = canvas.getByRole('button', { name: 'Refresh' });
+    const point = centerOf(refresh);
+    const hit = document.elementFromPoint(point.x, point.y);
+    expect(hit).not.toBeNull();
+    expect(refresh.contains(hit)).toBe(true);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth + 1);
   },
 };
